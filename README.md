@@ -49,11 +49,15 @@ Available modes: `normal`, `kick`, `debug`, `safe`, `quick`, `status`, `stuck`, 
 
 ## Configuration
 
-Paths and ports are set at the top of the script:
+The script looks for Open WebUI in an `open-webui` folder next to the script. To use a different location, set the `OWUI_ROOT` environment variable:
+
+```powershell
+$env:OWUI_ROOT = "C:\path\to\open-webui"
+```
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `$Root` | `F:\llm\open-webui` | Install folder |
+| `$Root` | `<script folder>\open-webui` or `$env:OWUI_ROOT` | Install folder |
 | `$MainPort` | `8080` | Main server port |
 | `$SafePort` | `8081` | Safe test instance port |
 | `$MainData` | `$Root\data` | Main data directory |
