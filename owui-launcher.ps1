@@ -2,12 +2,15 @@
 <#
   Open WebUI launcher
   Menu:   .\owui-launcher.ps1
-  Direct: .\owui-launcher.ps1 -Mode normal|kick|debug|safe|quick|status|stuck|tail|stop|network|rag
+  Direct: .\owui-launcher.ps1 -Mode normal|kick|debug|safe|quick|status|stuck|tail|stop|network|profile
 #>
-param([ValidateSet('','normal','kick','debug','safe','quick','status','stuck','tail','stop','network','rag')]
+param([ValidateSet('','normal','kick','debug','safe','quick','status','stuck','tail','stop','network','profile')]
       [string]$Mode = '')
 
-$Root     = 'F:\llm\open-webui'
+# Install folder: $env:OWUI_ROOT if set, otherwise an "open-webui" folder next to this script
+$ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { $PWD.Path }
+$Root      = if ($env:OWUI_ROOT) { $env:OWUI_ROOT } else { Join-Path $ScriptDir 'open-webui' }
+
 $Venv     = "$Root\venv\Scripts\Activate.ps1"
 $LogDir   = "$Root\logs"
 $KeyFile  = "$Root\.apikey"
@@ -16,6 +19,14 @@ $SafePort = 8081
 $MainData = "$Root\data"
 $SafeData = "$Root\data-safe"
 New-Item -ItemType Directory -Force $LogDir | Out-Null
+
+# RAG profiles: pick by VRAM tier. Values are starting points, not measured limits.
+$RagProfiles = @(
+    @{ Name='Small  (4 GB VRAM)';   MaxGB=4;   Batch=4;  Conc=1; Chunk=800;  Overlap=100; TopK=4; Hybrid=$false }
+    @{ Name='Medium (8 GB VRAM)';   MaxGB=8;   Batch=8;  Conc=1; Chunk=1000; Overlap=150; TopK=5; Hybrid=$false }
+    @{ Name='Large  (12 GB VRAM)';  MaxGB=12;  Batch=16; Conc=2; Chunk=1000; Overlap=150; TopK=6; Hybrid=$false }
+    @{ Name='XL     (16+ GB VRAM)'; MaxGB=999; Batch=32; Conc=2; Chunk=1200; Overlap=200; TopK=8; Hybrid=$true  }
+)
 
 function Get-ApiKey {
     if (Test-Path $KeyFile) { return (Get-Content $KeyFile -Raw).Trim() }
@@ -64,7 +75,7 @@ function Start-Server {
         return
     }
 
-    $log    = "$LogDir\owui-$Name-$(Get-Date -Format yyyyMMdd-HHmmss).log"
+    $log     = "$LogDir\owui-$Name-$(Get-Date -Format yyyyMMdd-HHmmss).log"
     $runFile = "$LogDir\run-$Name.ps1"
     $lines = @(
         ". '$Venv'",
@@ -156,18 +167,52 @@ function Test-Network {
     }
 }
 
-function Set-RagRecommended {
-    $c   = Api '/api/v1/retrieval/config'
-    $ocr = Read-Host 'Run OCR on images inside PDFs? (slow on big manuals) [y/N]'
-    $c.PDF_EXTRACT_IMAGES                    = ($ocr -eq 'y')
-    $c.TEXT_SPLITTER                         = 'token'
-    $c.CHUNK_SIZE                            = 1000
-    $c.CHUNK_OVERLAP                         = 150
-    $c.ENABLE_MARKDOWN_HEADER_TEXT_SPLITTER  = $true
-    $c.ENABLE_RAG_HYBRID_SEARCH              = $false
-    $c.TOP_K                                 = 5
+function Get-HardwareInfo {
+    $ramGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+    $vramGB = $null
+    if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+        $mb = [int](& nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | Select-Object -First 1)
+        $vramGB = [math]::Round($mb / 1024)
+    }
+    [pscustomobject]@{ RAM_GB = $ramGB; VRAM_GB = $vramGB }
+}
+
+function Set-RagProfile {
+    $hw = Get-HardwareInfo
+    $vramText = if ($hw.VRAM_GB) { "$($hw.VRAM_GB) GB" } else { 'unknown (no nvidia-smi)' }
+    "Detected: RAM $($hw.RAM_GB) GB, VRAM $vramText"
+
+    $recommended = $null
+    if ($hw.VRAM_GB) { $recommended = $RagProfiles | Where-Object { $hw.VRAM_GB -le $_.MaxGB } | Select-Object -First 1 }
+
+    for ($i = 0; $i -lt $RagProfiles.Count; $i++) {
+        $mark = if ($RagProfiles[$i] -eq $recommended) { ' (recommended)' } else { '' }
+        "  $($i + 1)  $($RagProfiles[$i].Name)$mark"
+    }
+    $pick = Read-Host 'Choose a profile number (blank = cancel)'
+    if (-not $pick) { return 'Cancelled' }
+    $index = 0
+    if (-not [int]::TryParse($pick, [ref]$index) -or $index -lt 1 -or $index -gt $RagProfiles.Count) {
+        return 'Invalid choice, nothing changed'
+    }
+    $p = $RagProfiles[$index - 1]
+
+    # Chunking and retrieval settings
+    $c = Api '/api/v1/retrieval/config'
+    $c.TEXT_SPLITTER            = 'token'
+    $c.CHUNK_SIZE               = $p.Chunk
+    $c.CHUNK_OVERLAP            = $p.Overlap
+    $c.TOP_K                    = $p.TopK
+    $c.ENABLE_RAG_HYBRID_SEARCH = $p.Hybrid
     Api '/api/v1/retrieval/config/update' -Method Post -Body $c | Out-Null
-    'RAG settings saved. Restart the server (option 5) so they apply everywhere.'
+
+    # Embedding throughput (this endpoint needs the full embedding object)
+    $e = Api '/api/v1/retrieval/embedding'
+    $e.RAG_EMBEDDING_BATCH_SIZE          = $p.Batch
+    $e.RAG_EMBEDDING_CONCURRENT_REQUESTS = $p.Conc
+    Api '/api/v1/retrieval/embedding/update' -Method Post -Body $e | Out-Null
+
+    "Applied $($p.Name). Restart the server (option 5) so it takes effect."
 }
 
 function Invoke-Choice([string]$Choice) {
@@ -189,7 +234,7 @@ function Invoke-Choice([string]$Choice) {
             if ($o) { Stop-Process -Id $o.Id -Force; 'Main server stopped' } else { 'Nothing is listening on the main port' }
         }
         'network' { Test-Network }
-        'rag'     { Set-RagRecommended }
+        'profile' { Set-RagProfile }
     }
 }
 
@@ -200,8 +245,9 @@ function Show-Menu {
     if (Test-Up $MainPort) { $state = 'RUNNING' } elseif ($o) { $state = "port busy: $($o.ProcessName)" }
     Write-Host ''
     Write-Host '  OPEN WEBUI LAUNCHER' -ForegroundColor Cyan
-    Write-Host "  main  http://localhost:$MainPort   [$state]"
-    Write-Host "  safe  http://localhost:$SafePort   (separate, empty data folder)"
+    Write-Host "  install  $Root"
+    Write-Host "  main     http://localhost:$MainPort   [$state]"
+    Write-Host "  safe     http://localhost:$SafePort   (separate, empty data folder)"
     Write-Host ''
     Write-Host '  START'
     Write-Host '   1  Normal start'
@@ -216,7 +262,7 @@ function Show-Menu {
     Write-Host '   8  Watch log (filtered, new window)'
     Write-Host '   9  Stop main server'
     Write-Host '  10  Network check (tokenizer, HF, search)'
-    Write-Host '  11  Apply recommended RAG settings'
+    Write-Host '  11  Apply RAG profile (detects RAM and VRAM)'
     Write-Host ''
     Write-Host '   0  Exit'
     Write-Host ''
@@ -224,7 +270,7 @@ function Show-Menu {
 }
 
 $map = @{ '1'='normal'; '2'='kick'; '3'='debug'; '4'='safe'; '5'='quick'; '6'='status'
-          '7'='stuck'; '8'='tail'; '9'='stop'; '10'='network'; '11'='rag' }
+          '7'='stuck'; '8'='tail'; '9'='stop'; '10'='network'; '11'='profile' }
 
 if ($Mode) {
     Invoke-Choice $Mode
